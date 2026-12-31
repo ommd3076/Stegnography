@@ -1,4 +1,5 @@
 import sys
+import io
 import base64
 import os
 import zlib
@@ -244,14 +245,16 @@ class StegoCryptoApp(QMainWindow):
 
     def show_image_preview(self, image_path):
         try:
-            img = Image.open(image_path)
-            img.thumbnail((320, 320))
-            img.save("_preview_tmp.png")
-            pixmap = QPixmap("_preview_tmp.png")
+            with Image.open(image_path) as img:
+                img.thumbnail((320, 320))
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+            pixmap = QPixmap()
+            if not pixmap.loadFromData(buf.getvalue(), "PNG"):
+                raise ValueError("Unable to decode preview image.")
             self.img_label.setPixmap(pixmap)
             self.img_label.setText("")
             self.log(f"Previewed image: {os.path.basename(image_path)}")
-            os.remove("_preview_tmp.png")
         except Exception as e:
             self.img_label.setText("Cannot preview image")
             self.log(f"Failed to preview image: {str(e)}")
@@ -327,7 +330,7 @@ class StegoCryptoApp(QMainWindow):
         self.layout.addWidget(msg_label)
         self.audio_msg_entry = QTextEdit()
         self.audio_msg_entry.setFixedHeight(90)
-        self.audio_msg_entry.setStyleSheet("color: #000;")  # Set text color to black
+        self.audio_msg_entry.setStyleSheet("color: #000; background: #fff;")
         self.layout.addWidget(self.audio_msg_entry)
 
         # Capacity indicator
@@ -407,10 +410,15 @@ class StegoCryptoApp(QMainWindow):
             self.audio_log(f"Error during encryption/hiding: {str(e)}")
 
     def hide_message_in_wav(self, input_wav, output_wav, message, delimiter):
-        song = wave.open(input_wav, mode='rb')
-        frame_bytes = bytearray(list(song.readframes(song.getnframes())))
+        with wave.open(input_wav, mode='rb') as song:
+            params = song.getparams()
+            frame_bytes = bytearray(song.readframes(song.getnframes()))
 
-        bits = list(''.join([bin(ord(i)).lstrip('0b').rjust(8, '0') for i in message]))
+        for ch in message:
+            if ord(ch) > 255:
+                raise ValueError("Audio payload must contain single-byte characters.")
+
+        bits = ''.join(f'{ord(ch):08b}' for ch in message)
         if len(bits) > len(frame_bytes):
             raise ValueError("Message too large to hide in this audio file.")
 
@@ -418,9 +426,8 @@ class StegoCryptoApp(QMainWindow):
             frame_bytes[i] = (frame_bytes[i] & 254) | int(bit)
 
         with wave.open(output_wav, 'wb') as fd:
-            fd.setparams(song.getparams())
+            fd.setparams(params)
             fd.writeframes(bytes(frame_bytes))
-        song.close()
 
     def decrypt_and_show_audio(self):
         input_audio, _ = QFileDialog.getOpenFileName(self, "Select WAV Audio File With Hidden Message", "", "WAV Files (*.wav)")
@@ -428,17 +435,14 @@ class StegoCryptoApp(QMainWindow):
             self.audio_log("No audio file selected for decryption.")
             return
         try:
-            message = self.reveal_message_from_wav(input_audio)
+            delimiter = "###END###"
+            message = self.reveal_message_from_wav(input_audio, delimiter=delimiter)
             if not message:
                 QMessageBox.warning(self, "Error", "No hidden message found in this audio file")
                 self.audio_log("No hidden message found in selected audio file.")
                 return
 
-            delimiter = "###END###"
-            if delimiter in message:
-                encrypted_message = message.split(delimiter)[0]
-            else:
-                encrypted_message = message
+            encrypted_message = message.split(delimiter, 1)[0] if delimiter in message else message
 
             decrypted_compressed = self.fernet.decrypt(encrypted_message.encode())
             decrypted_message = zlib.decompress(decrypted_compressed).decode()
@@ -450,17 +454,26 @@ class StegoCryptoApp(QMainWindow):
             QMessageBox.critical(self, "Error", f"An error occurred: {str(e)}")
             self.audio_log(f"Error during decryption/revealing: {str(e)}")
 
-    def reveal_message_from_wav(self, stego_wav):
-        song = wave.open(stego_wav, mode='rb')
-        frame_bytes = bytearray(list(song.readframes(song.getnframes())))
-        extracted = [frame_bytes[i] & 1 for i in range(len(frame_bytes))]
-        # decode all bytes then stop naturally by delimiter/fernet decode
-        message = "".join(
-            chr(int("".join(map(str, extracted[i * 8:(i + 1) * 8])), 2))
-            for i in range(len(extracted) // 8)
-        )
-        song.close()
-        return message
+    def reveal_message_from_wav(self, stego_wav, delimiter="###END###"):
+        with wave.open(stego_wav, mode='rb') as song:
+            frame_bytes = song.readframes(song.getnframes())
+
+        total_chars = len(frame_bytes) // 8
+        chars = []
+        delim_len = len(delimiter) if delimiter else 0
+
+        for i in range(total_chars):
+            byte_val = 0
+            base = i * 8
+            for offset in range(8):
+                byte_val = (byte_val << 1) | (frame_bytes[base + offset] & 1)
+            chars.append(chr(byte_val))
+            if delim_len and len(chars) >= delim_len and "".join(chars[-delim_len:]) == delimiter:
+                return "".join(chars)
+
+        if delimiter:
+            return ""
+        return "".join(chars)
 
     # Drag & Drop handlers
     def dragEnterEvent(self, event):
